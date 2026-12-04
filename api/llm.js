@@ -762,8 +762,10 @@ async function analyzeViaSerpApi(query, brands, location) {
     google_domain: process.env.SERP_DOMAIN || 'google.fr',
     api_key: apiKey
   });
-  if (location && String(location).trim()) params.set('location', String(location).trim().slice(0, 120));
-  const { data, locationIgnored } = await serpSearch(params);
+  const loc = await resolveSerpLocation(location);
+  if (loc.canonical) params.set('location', loc.canonical);
+  const { data, locationIgnored: serpIgnored } = await serpSearch(params);
+  const locationIgnored = loc.unknown || serpIgnored;
 
   let aio = data.ai_overview || null;
   if (aio?.page_token && !aio.text_blocks) {
@@ -785,10 +787,41 @@ async function analyzeViaSerpApi(query, brands, location) {
     hasAiOverview: Boolean(aioText), content,
     aiOverview: aioText || null, aiOverviewSources: aioSources, organic,
     location: location || null,
+    locationUsed: locationIgnored ? null : (loc.canonical || null),
     locationIgnored,
+    locationUnknown: loc.unknown,
     sources: [...aioSources, ...organicClean.map(o => ({ title: o.title, link: o.link }))],
     mentionText: `${aioText || ''}\n${organicClean.map(o => o.title + ' ' + o.snippet).join(' ')}`
   };
+}
+
+// SerpAPI n'accepte que des localisations de sa base (« Paris,Ile-de-France,France »). Une saisie libre
+// mal orthographiée (« Pais, France ») renvoie 400 « Unsupported location ». On résout donc la saisie via
+// l'API Locations (gratuite, sans clé) ; si rien ne correspond, la recherche part sans localisation.
+const norm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+const locationCache = new Map();
+async function resolveSerpLocation(location) {
+  const raw = String(location || '').trim().slice(0, 120);
+  if (!raw) return { canonical: null, unknown: false };
+  if (locationCache.has(raw)) return locationCache.get(raw);
+  const parts = raw.split(',').map(x => x.trim()).filter(Boolean);
+  const city = parts[0], country = parts.length > 1 ? norm(parts[parts.length - 1]) : '';
+  let result;
+  try {
+    const r = await fetch(`https://serpapi.com/locations.json?${new URLSearchParams({ q: city, limit: '20' })}`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const list = (await r.json()) || [];
+    const inCountry = list.filter(l => !country || norm(l.canonical_name).split(',').some(seg => seg === country) || norm(l.country_code) === country);
+    const best = inCountry.find(l => norm(l.name) === norm(city)) || inCountry[0];
+    result = best ? { canonical: best.canonical_name, unknown: false } : { canonical: null, unknown: true };
+  } catch (e) {
+    // API Locations indisponible : on tente la saisie brute, serpSearch retombera sans localisation si refusée
+    console.warn(`⚠️ [SERPAPI] résolution de localisation impossible (${e.message})`);
+    return { canonical: raw, unknown: false };
+  }
+  if (result.unknown) console.warn(`⚠️ [SERPAPI] localisation inconnue « ${raw} » : recherche sans localisation`);
+  locationCache.set(raw, result);
+  return result;
 }
 
 // SerpAPI renvoie parfois 503 « We couldn't get valid results… » ou 429 : échecs passagers côté Google.
@@ -801,12 +834,14 @@ async function serpSearch(params) {
     if (!response.ok) {
       const err = new Error(`SerpAPI Error ${response.status}: ${await readError(response)}`);
       err.retryable = response.status === 429 || response.status >= 500;
+      err.badLocation = response.status === 400 && /location/i.test(err.message);
       throw err;
     }
     const data = await response.json();
     if (data.error) {
       const err = new Error(`SerpAPI Error: ${data.error}`);
       err.retryable = /couldn't get valid results|try again later/i.test(data.error);
+      err.badLocation = /unsupported .*location/i.test(data.error);
       throw err;
     }
     return data;
@@ -821,7 +856,7 @@ async function serpSearch(params) {
       await sleep(SERP_RETRY_DELAYS[i]);
     }
   }
-  if (lastError.retryable && params.has('location')) {
+  if ((lastError.retryable || lastError.badLocation) && params.has('location')) {
     const p2 = new URLSearchParams(params); p2.delete('location');
     console.warn('⚠️ [SERPAPI] échec avec localisation, dernier essai sans localisation');
     try { return { data: await attempt(p2), locationIgnored: true }; } catch (e) { lastError = e; }
