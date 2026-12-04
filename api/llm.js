@@ -764,6 +764,8 @@ async function analyzeViaSerpApi(query, brands, location) {
   });
   const loc = await resolveSerpLocation(location);
   if (loc.canonical) params.set('location', loc.canonical);
+  const g = GOOGLE_BY_COUNTRY[loc.countryCode];
+  if (g) { params.set('gl', loc.countryCode); params.set('hl', g[0]); params.set('google_domain', g[1]); }
   const { data, locationIgnored: serpIgnored } = await serpSearch(params);
   const locationIgnored = loc.unknown || serpIgnored;
 
@@ -800,12 +802,27 @@ async function analyzeViaSerpApi(query, brands, location) {
 // l'API Locations (gratuite, sans clé) ; si rien ne correspond, la recherche part sans localisation.
 const norm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 const locationCache = new Map();
+const COUNTRY_FR_EN = {
+  espagne: 'spain', allemagne: 'germany', italie: 'italy', belgique: 'belgium', suisse: 'switzerland',
+  'royaume-uni': 'united kingdom', angleterre: 'united kingdom', 'etats-unis': 'united states', 'pays-bas': 'netherlands',
+  autriche: 'austria', irlande: 'ireland', pologne: 'poland', maroc: 'morocco', mexique: 'mexico', bresil: 'brazil',
+  danemark: 'denmark', suede: 'sweden', norvege: 'norway', grece: 'greece', algerie: 'algeria', tunisie: 'tunisia'
+};
+// Langue et domaine Google selon le pays de la localisation (sinon : réglages FR par défaut)
+const GOOGLE_BY_COUNTRY = {
+  fr: ['fr', 'google.fr'], es: ['es', 'google.es'], it: ['it', 'google.it'], de: ['de', 'google.de'], pt: ['pt', 'google.pt'],
+  be: ['fr', 'google.be'], ch: ['fr', 'google.ch'], lu: ['fr', 'google.lu'], nl: ['nl', 'google.nl'], at: ['de', 'google.at'],
+  gb: ['en', 'google.co.uk'], ie: ['en', 'google.ie'], us: ['en', 'google.com'], ca: ['fr', 'google.ca'], ma: ['fr', 'google.co.ma'],
+  mx: ['es', 'google.com.mx'], br: ['pt', 'google.com.br'], pl: ['pl', 'google.pl']
+};
 async function resolveSerpLocation(location) {
   const raw = String(location || '').trim().slice(0, 120);
   if (!raw) return { canonical: null, unknown: false };
   if (locationCache.has(raw)) return locationCache.get(raw);
   const parts = raw.split(',').map(x => x.trim()).filter(Boolean);
-  const city = parts[0], country = parts.length > 1 ? norm(parts[parts.length - 1]) : '';
+  const city = parts[0];
+  let country = parts.length > 1 ? norm(parts[parts.length - 1]) : '';
+  country = COUNTRY_FR_EN[country] || country; // la base SerpAPI est en anglais (« Spain », pas « Espagne »)
   let result;
   try {
     const r = await fetch(`https://serpapi.com/locations.json?${new URLSearchParams({ q: city, limit: '20' })}`);
@@ -813,7 +830,7 @@ async function resolveSerpLocation(location) {
     const list = (await r.json()) || [];
     const inCountry = list.filter(l => !country || norm(l.canonical_name).split(',').some(seg => seg === country) || norm(l.country_code) === country);
     const best = inCountry.find(l => norm(l.name) === norm(city)) || inCountry[0];
-    result = best ? { canonical: best.canonical_name, unknown: false } : { canonical: null, unknown: true };
+    result = best ? { canonical: best.canonical_name, countryCode: norm(best.country_code), unknown: false } : { canonical: null, unknown: true };
   } catch (e) {
     // API Locations indisponible : on tente la saisie brute, serpSearch retombera sans localisation si refusée
     console.warn(`⚠️ [SERPAPI] résolution de localisation impossible (${e.message})`);
