@@ -212,18 +212,33 @@ function isMissingColumnError(e) {
   return /PGRST204|42703|column .* does not exist|Could not find the '.*' column/i.test(String(e && e.message));
 }
 
+// Supabase renvoie au plus 1000 lignes par requête (max-rows) : on lit par pages jusqu'à `limit`.
+// L'id départage les lignes de même date pour que les pages ne se chevauchent pas.
+const HISTORY_PAGE = 1000;
 async function readHistory({ select, order, limit, since, brand, provider }) {
-  const build = (sel) => {
-    const params = new URLSearchParams({ select: sel, order, limit: String(limit), created_at: `gte.${since}` });
+  const dir = /\.desc$/.test(order) ? 'desc' : 'asc';
+  const build = (sel, offset, size) => {
+    const params = new URLSearchParams({ select: sel, order: `${order},id.${dir}`, limit: String(size), offset: String(offset), created_at: `gte.${since}` });
     if (brand) params.set('brand', `eq.${brand}`);
     if (provider) params.set('provider', `eq.${provider}`);
     return `geo_runs?${params}`;
   };
+  const readAll = async (sel) => {
+    const rows = [];
+    while (rows.length < limit) {
+      const size = Math.min(HISTORY_PAGE, limit - rows.length);
+      const page = (await supabase('GET', build(sel, rows.length, size))) || [];
+      rows.push(...page);
+      // Page vide = fin des données (une page plus courte que demandé peut venir d'un plafond serveur plus bas)
+      if (!page.length) break;
+    }
+    return rows;
+  };
   try {
-    return await supabase('GET', build(`${select},ranks,sentiments`));
+    return await readAll(`${select},ranks,sentiments`);
   } catch (e) {
     if (!isMissingColumnError(e)) throw e;
-    return supabase('GET', build(select));
+    return readAll(select);
   }
 }
 
