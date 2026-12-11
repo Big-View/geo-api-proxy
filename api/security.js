@@ -85,14 +85,15 @@ function safeEqual(a, b) {
 }
 
 // ---------- Accès clients ----------
-// config/clients.json : [{ id, name, tokenSha256, brands: [], disabled? }]
+// config/clients.json : [{ id, name, tokenSha256, brands: [], dailyLimit?, disabled? }]
 // Empreinte d'un nouveau jeton : node scripts/new-client-token.js
 const CLIENTS_FILE = path.join(__dirname, '..', 'config', 'clients.json');
 let clients = [];
 try {
   clients = JSON.parse(fs.readFileSync(CLIENTS_FILE, 'utf8'))
     .filter(c => c && !c.disabled && /^[a-f0-9]{64}$/i.test(c.tokenSha256 || '') && Array.isArray(c.brands) && c.brands.length)
-    .map(c => ({ id: String(c.id), name: String(c.name || c.id), hash: Buffer.from(c.tokenSha256.toLowerCase(), 'hex'), brands: c.brands.map(String) }));
+    .map(c => ({ id: String(c.id), name: String(c.name || c.id), hash: Buffer.from(c.tokenSha256.toLowerCase(), 'hex'), brands: c.brands.map(String),
+      dailyLimit: Number.isFinite(c.dailyLimit) ? c.dailyLimit : undefined }));
   console.log(`🔑 [AUTH] ${clients.length} accès client(s) actif(s)`);
 } catch (e) {
   if (e.code !== 'ENOENT') console.error('⚠️ [AUTH] config/clients.json illisible :', e.message);
@@ -121,7 +122,7 @@ function checkAuth(req, res) {
   }
   const client = token ? findClient(token) : null;
   if (client) {
-    req.geoAccess = { role: 'client', id: client.id, name: client.name, brands: client.brands };
+    req.geoAccess = { role: 'client', id: client.id, name: client.name, brands: client.brands, dailyLimit: client.dailyLimit };
     return true;
   }
   console.log('❌ [UNAUTHORIZED] token', token ? 'présent mais invalide' : 'manquant');
