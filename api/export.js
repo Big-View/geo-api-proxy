@@ -48,7 +48,7 @@ const FONTS = {
   bodyBold: path.join(ASSETS, 'fonts', 'roboto-latin-700-normal.woff')
 };
 
-module.exports = function(app, { checkAuth, historyConfigured, readSovRows, readRunRows, sovFilters, aggregateShareOfVoice, normalize }) {
+module.exports = function(app, { checkAuth, checkBrand, teamOnly, historyConfigured, readSovRows, readRunRows, sovFilters, aggregateShareOfVoice, normalize }) {
 
   app.get('/assets/logo-bigview.png', (req, res) => res.sendFile(LOGO));
   app.get('/assets/eye-:level.png', (req, res) => res.sendFile(eyeFile(req.params.level)));
@@ -57,6 +57,8 @@ module.exports = function(app, { checkAuth, historyConfigured, readSovRows, read
     if (!checkAuth(req, res)) return;
     if (!historyConfigured()) return res.status(503).json({ error: 'History not configured', configured: false });
     const f = sovFilters(req.query);
+    if (!checkBrand(req, res, f.brand)) return;
+    if (String(req.query.format).toLowerCase() === 'slides' && !teamOnly(req, res, 'Google Slides')) return;
     const periodMode = !f.brand || req.query.days != null;
     try {
       let rows, period, runId = null;
@@ -70,7 +72,8 @@ module.exports = function(app, { checkAuth, historyConfigured, readSovRows, read
       }
       await sendExport(res, {
         format: req.query.format, type: req.query.type, shareWith: req.query.shareWith,
-        brand: f.brand, rows, period, provider: f.provider, runId, baseUrl: baseUrlOf(req)
+        brand: f.brand, rows, period, provider: f.provider, runId, baseUrl: baseUrlOf(req),
+        hideDrive: req.geoAccess.role === 'client'
       });
     } catch (error) {
       console.error('❌ [ERROR] export:', error.message);
@@ -80,6 +83,8 @@ module.exports = function(app, { checkAuth, historyConfigured, readSovRows, read
 
   app.post('/api/export', async (req, res) => {
     if (!checkAuth(req, res)) return;
+    if (!checkBrand(req, res, req.body.brand)) return;
+    if (String(req.body.format).toLowerCase() === 'slides' && !teamOnly(req, res, 'Google Slides')) return;
     const rows = Array.isArray(req.body.rows) ? req.body.rows.slice(0, 5000) : [];
     const previousRows = Array.isArray(req.body.previousRows) ? req.body.previousRows.slice(0, 5000) : [];
     if (!rows.length) return res.status(400).json({ error: 'Bad Request', message: 'rows[] is required' });
@@ -90,7 +95,8 @@ module.exports = function(app, { checkAuth, historyConfigured, readSovRows, read
       await sendExport(res, {
         format: req.body.format, type: req.body.type, shareWith: req.body.shareWith,
         brand: req.body.brand || null, rows: all, period: req.body.period || null, title: req.body.title,
-        runId: 'courante', baseUrl: baseUrlOf(req)
+        runId: 'courante', baseUrl: baseUrlOf(req),
+        hideDrive: req.geoAccess.role === 'client'
       });
     } catch (error) {
       console.error('❌ [ERROR] export:', error.message);
@@ -117,10 +123,11 @@ module.exports = function(app, { checkAuth, historyConfigured, readSovRows, read
         const driveName = `${report.title} - ${label} - ${report.generatedAt.toLocaleDateString('fr-FR')}.${format}`;
         try {
           const file = await saveToDrive(driveName, mime.split(';')[0], body);
-          res.setHeader('X-Drive-Url', file.webViewLink || `https://drive.google.com/file/d/${file.id}/view`);
+          // Client : la copie reste dans le Drive Big View, sans lui montrer un lien qu'il ne peut pas ouvrir
+          if (!opts.hideDrive) res.setHeader('X-Drive-Url', file.webViewLink || `https://drive.google.com/file/d/${file.id}/view`);
         } catch (e) {
           console.error('⚠️ [DRIVE] copie du rapport non enregistrée :', e.message);
-          res.setHeader('X-Drive-Error', encodeURIComponent(e.message.slice(0, 200)));
+          if (!opts.hideDrive) res.setHeader('X-Drive-Error', encodeURIComponent(e.message.slice(0, 200)));
         }
       }
       res.setHeader('Content-Type', mime);

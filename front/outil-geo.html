@@ -483,8 +483,8 @@
     <div class="login-overlay" id="loginOverlay">
         <form class="login-box" id="loginForm">
             <h2>Connexion</h2>
-            <p>Saisissez le jeton d'équipe de l'outil GEO. Il est gardé dans ce navigateur uniquement.</p>
-            <input type="password" id="loginToken" placeholder="Jeton d'équipe" autocomplete="current-password" required>
+            <p>Saisissez votre jeton d'accès à l'outil GEO. Il est gardé dans ce navigateur uniquement.</p>
+            <input type="password" id="loginToken" placeholder="Jeton d'accès" autocomplete="current-password" required>
             <div class="login-error" id="loginError"></div>
             <button class="btn-analyze" type="submit" id="loginBtn" style="width:100%">Se connecter</button>
         </form>
@@ -618,13 +618,47 @@
                 if (!r.ok) { $('loginError').textContent = `Proxy indisponible (erreur ${r.status}) : réessayez dans 30 secondes.`; return; }
                 teamToken = candidate;
                 try { localStorage.setItem(TOKEN_KEY, candidate); } catch {}
+                const a = await r.json().catch(() => ({})); applyAccess(a); showUsage(a.usage);
                 $('loginOverlay').classList.remove('visible');
                 loginWaiters.splice(0).forEach(r => r());
             } catch {
                 $('loginError').textContent = 'Proxy injoignable (Render sort de veille) : réessayez dans 30 secondes.';
             } finally { btn.disabled = false; btn.textContent = 'Se connecter'; }
         });
-        $('logoutBtn').addEventListener('click', () => { forgetToken(); askToken(); });
+        $('logoutBtn').addEventListener('click', () => { forgetToken(); applyAccess({ role: 'team' }); askToken(); });
+
+        // ---------- Accès client : limité à ses marques, sans Google Slides ----------
+        let access = { role: 'team' };
+        function applyAccess(a) {
+            access = a && a.role === 'client' && a.client ? a : { role: 'team' };
+            const client = access.role === 'client';
+            document.querySelectorAll('[data-export="slides"]').forEach(b => { b.style.display = client ? 'none' : ''; });
+            $('logoutBtn').textContent = client ? 'Se déconnecter' : 'Changer de jeton';
+            let list = $('clientBrands');
+            if (!list) { list = document.createElement('datalist'); list.id = 'clientBrands'; document.body.appendChild(list); }
+            list.innerHTML = client ? access.client.brands.map(b => `<option value="${esc(b)}">`).join('') : '';
+            if (client) {
+                brandInput.setAttribute('list', 'clientBrands');
+                const ok = access.client.brands.map(normalize);
+                if (!ok.includes(normalize(brandInput.value.trim()))) {
+                    brandInput.value = access.client.brands[0];
+                    brandInput.dispatchEvent(new Event('change'));
+                }
+            } else brandInput.removeAttribute('list');
+        }
+        // Compteur du jour, affiché à côté du statut du proxy
+        function showUsage(u) {
+            let el = $('usageInfo');
+            if (!el) { el = document.createElement('span'); el.id = 'usageInfo'; el.style.marginLeft = '8px'; $('proxyStatus').insertBefore(el, $('logoutBtn')); }
+            el.textContent = u && u.limit ? `· ${u.used} / ${u.limit} analyses aujourd'hui` : '';
+        }
+        async function loadAccess() {
+            if (!teamToken) return;
+            try {
+                const r = await fetch(PROXY_BASE + '/api/auth-check', { headers: { 'x-geo-token': teamToken } });
+                if (r.ok) { const a = await r.json(); applyAccess(a); showUsage(a.usage); }
+            } catch { /* proxy en veille : l'accès sera vérifié au prochain appel */ }
+        }
 
         function headers() { return { 'Content-Type': 'application/json', 'x-geo-token': teamToken }; }
         async function api(path, opts = {}, retried) {
@@ -783,6 +817,17 @@
 
             if (!proxyHealth) { const h = await checkProxy(false); if (!h) return alert('Le proxy ne répond pas. Réessayez dans 30 secondes (Render sort de veille).'); }
             const competitors = getCompetitors();
+            // Limite quotidienne : on vérifie avant de lancer qu'il reste assez d'analyses
+            const needed = prompts.length * providers.length;
+            try {
+                const u = await api('/api/usage');
+                if (u.remaining !== null && u.remaining !== undefined && u.remaining < needed) {
+                    showUsage(u);
+                    return alert(u.remaining === 0
+                        ? `Limite quotidienne atteinte (${u.limit} analyses par jour). Elle se remet à zéro à minuit.`
+                        : `Cette étude demande ${needed} analyses (${prompts.length} prompts × ${providers.length} canaux), il vous en reste ${u.remaining} aujourd'hui. Retirez des prompts ou des canaux, ou relancez demain.`);
+                }
+            } catch { /* proxy ancien sans /api/usage : on lance quand même */ }
             try { localStorage.setItem(BRAND_KEY, brand); } catch {}
             $('saveStatus').className = 'save-status';
             currentRun = { id: 'run_' + Date.now(), brand, competitors, prompts, providers, sector: sectorInput.value.trim(), angle: currentAngle, startedAt: new Date() };
@@ -820,6 +865,11 @@
                         results[key] = { status: 'ok', data, content, mentions, stats, mentioned: mentions[brand] > 0, noAio };
                     } catch (e) {
                         results[key] = { status: 'error', error: e.message, mentions: {}, mentioned: false };
+                        // Limite du jour atteinte : inutile d'envoyer les questions restantes
+                        if (e.data && e.data.code === 'daily_limit' && jobs.length) {
+                            done += jobs.length; jobs.length = 0;
+                            toast(e.message);
+                        }
                     }
                     done++; updateProgress(done, total); renderMatrix();
                 }
@@ -830,6 +880,7 @@
             progressLabel.textContent = `Terminé : ${total} réponses analysées`;
             await saveRunToHistory();
             loadHistory(true);
+            api('/api/usage').then(showUsage).catch(() => {});
         });
 
         function updateProgress(done, total) {
@@ -1170,6 +1221,7 @@
         (async () => {
             try { const b = localStorage.getItem(BRAND_KEY); if (b) brandInput.value = b; } catch {}
             const h = await checkProxy(true);
+            await loadAccess();
             historyMode = h && h.history ? 'server' : 'local';
             setHistoryStatus();
             loadHistory(true);

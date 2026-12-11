@@ -13,6 +13,7 @@
  *   GET  /api/progress → étude comparée à la précédente, global et par prompt (?brand=&run=)
  *   POST /api/export   → export { format, brand, rows[] } sur des lignes fournies
  *   GET  /api/health   → état de la config
+ *   GET  /api/usage    → consommation du jour et limite de l'utilisateur (api/usage.js)
  *
  * Marques (champ `brands`) : chaînes ou objets { name, aliases?: [], domain? }.
  *   Détection par mot entier, insensible casse/accents, tolérante aux séparateurs
@@ -29,18 +30,35 @@
  *   GEMINI_MODEL (défaut gemini-3.6-flash), SERPAPI_KEY
  *   SUPABASE_URL, SUPABASE_SERVICE_KEY (optionnels : sans eux, l'historique est désactivé)
  *   Sécurité (optionnels, voir api/security.js) : ALLOWED_ORIGINS, RATE_LIMIT_PER_MIN, SHARE_DOMAINS
+ *   Limites (api/usage.js) : CLIENT_DAILY_LIMIT (défaut 150), TEAM_DAILY_LIMIT (défaut 1000, 0 = illimité)
+ *   Alertes (api/alerts.js) : BREVO_API_KEY, ALERT_EMAIL, ALERT_FROM, ALERT_WEBHOOK_URL, ALERT_COOLDOWN_HOURS
  */
+
+const { providerFailure, PROVIDER_NAMES } = require('./alerts.js');
 
 module.exports = function(app) {
 
   // ---------- Auth commune ----------
   // Comparaison à temps constant et blocage après des échecs répétés : voir api/security.js
-  const { checkAuth } = require('./security.js');
+  // Jeton d'équipe : accès complet. Jeton client (config/clients.json) : limité à ses marques.
+  const { checkAuth, checkBrand, teamOnly } = require('./security.js');
+  // Limite quotidienne par utilisateur (api/usage.js) et alertes quota / crédit (api/alerts.js)
+  const { consume, usageOf } = require('./usage.js');
+  const who = (req) => req.geoAccess.role === 'client' ? req.geoAccess.name : "jeton d'équipe";
 
   // ---------- Vérification du jeton (écran de connexion de l'outil) ----------
   app.get("/api/auth-check", (req, res) => {
     if (!checkAuth(req, res)) return;
-    res.json({ status: 'ok' });
+    const a = req.geoAccess;
+    res.json(a.role === 'client'
+      ? { status: 'ok', role: 'client', client: { name: a.name, brands: a.brands }, usage: usageOf(a) }
+      : { status: 'ok', role: 'team', usage: usageOf(a) });
+  });
+
+  // ---------- Consommation du jour (limite quotidienne) ----------
+  app.get("/api/usage", (req, res) => {
+    if (!checkAuth(req, res)) return;
+    res.json({ status: 'ok', ...usageOf(req.geoAccess) });
   });
 
   // ---------- Health ----------
@@ -64,6 +82,10 @@ module.exports = function(app) {
   app.post("/api/llm", async (req, res) => {
     if (!checkAuth(req, res)) return;
     const { provider, query, brands, location, sentiment } = req.body;
+    // Client : la première marque (celle étudiée) doit être la sienne
+    const focus = Array.isArray(brands) && brands[0] ? (brands[0].name || brands[0]) : '';
+    if (!checkBrand(req, res, focus)) return;
+    if (!consume(req, res, 1)) return;
     console.log(`📤 [DISPATCHING] Provider: ${provider}`);
 
     if (!provider) return res.status(400).json({ error: 'Bad Request', message: 'Provider parameter is required' });
@@ -82,10 +104,19 @@ module.exports = function(app) {
       }
       enrichWithShareOfVoice(response, brands);
       if (sentiment !== false) await enrichWithSentiment(response, query);
+      if (response.sentimentError) providerFailure('anthropic', response.sentimentError, who(req));
       console.log(`✅ [SUCCESS] ${provider}`);
       return res.status(200).json(response);
     } catch (error) {
       console.error(`❌ [ERROR] ${provider}:`, error.message);
+      // Quota / crédit épuisé ou clé refusée : l'équipe est prévenue, l'utilisateur a un message clair
+      const blocked = providerFailure(String(provider).toLowerCase(), error.message, who(req));
+      if (blocked) {
+        const name = PROVIDER_NAMES[String(provider).toLowerCase()] || provider;
+        return res.status(503).json({ error: 'Provider blocked', code: 'provider_blocked', provider, kind: blocked,
+          message: `${name} est momentanément indisponible (${blocked === 'quota' ? 'quota atteint' : 'accès refusé'}). L'équipe Big View est prévenue.`,
+          detail: error.message });
+      }
       return res.status(500).json({ error: 'API Error', message: error.message, provider });
     }
   });
@@ -95,12 +126,17 @@ module.exports = function(app) {
     if (!checkAuth(req, res)) return;
     const { brand, sector, angle, count, language } = req.body;
     if (!brand) return res.status(400).json({ error: 'Bad Request', message: 'brand is required' });
+    if (!checkBrand(req, res, brand)) return;
+    if (!consume(req, res, 1)) return;
 
     try {
       const prompts = await suggestPrompts({ brand, sector, angle, count, language });
       return res.json({ status: 'success', angle: angle || 'direct', prompts });
     } catch (error) {
       console.error("❌ [ERROR] suggest:", error.message);
+      if (providerFailure('anthropic', error.message, who(req))) {
+        return res.status(503).json({ error: 'Provider blocked', code: 'provider_blocked', message: "La suggestion de prompts est momentanément indisponible. L'équipe Big View est prévenue." });
+      }
       return res.status(500).json({ error: 'API Error', message: error.message });
     }
   });
@@ -112,6 +148,7 @@ module.exports = function(app) {
 
     const rows = Array.isArray(req.body.rows) ? req.body.rows : [];
     if (!rows.length) return res.status(400).json({ error: 'Bad Request', message: 'rows[] is required' });
+    for (const b of new Set(rows.map(r => String(r.brand || '')))) if (!checkBrand(req, res, b)) return;
 
     const clean = rows.map(r => ({
       ...historyExtras(r),
@@ -151,6 +188,7 @@ module.exports = function(app) {
     if (!historyConfigured()) return res.status(503).json({ error: 'History not configured', configured: false });
 
     const brand = req.query.brand ? String(req.query.brand) : null;
+    if (!checkBrand(req, res, brand)) return;
     const days = Math.min(parseInt(req.query.days || '90', 10) || 90, 365);
     const limit = Math.min(parseInt(req.query.limit || '2000', 10) || 2000, 5000);
     const since = new Date(Date.now() - days * 86400000).toISOString();
@@ -173,6 +211,7 @@ module.exports = function(app) {
     if (!historyConfigured()) return res.status(503).json({ error: 'History not configured', configured: false });
 
     const { brand, provider, days } = sovFilters(req.query);
+    if (!checkBrand(req, res, brand)) return;
 
     try {
       const rows = await readSovRows({ brand, provider, days });
@@ -191,10 +230,10 @@ module.exports = function(app) {
   });
 
   // ---------- Exports CSV / PDF / Google Slides ----------
-  require('./export.js')(app, { checkAuth, historyConfigured, readSovRows, readRunRows, sovFilters, aggregateShareOfVoice, normalize });
+  require('./export.js')(app, { checkAuth, checkBrand, teamOnly, historyConfigured, readSovRows, readRunRows, sovFilters, aggregateShareOfVoice, normalize });
 
   // ---------- Études : relancer les mêmes prompts, progression ----------
-  require('./runs.js')(app, { checkAuth, historyConfigured, readRunRows, aggregateShareOfVoice, normalize });
+  require('./runs.js')(app, { checkAuth, checkBrand, historyConfigured, readRunRows, aggregateShareOfVoice, normalize });
 };
 
 // =====================================================
