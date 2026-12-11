@@ -35,12 +35,16 @@ module.exports = function(app) {
 
   // ---------- Auth commune ----------
   // Comparaison à temps constant et blocage après des échecs répétés : voir api/security.js
-  const { checkAuth } = require('./security.js');
+  // Jeton d'équipe : accès complet. Jeton client (config/clients.json) : limité à ses marques.
+  const { checkAuth, checkBrand, teamOnly } = require('./security.js');
 
   // ---------- Vérification du jeton (écran de connexion de l'outil) ----------
   app.get("/api/auth-check", (req, res) => {
     if (!checkAuth(req, res)) return;
-    res.json({ status: 'ok' });
+    const a = req.geoAccess;
+    res.json(a.role === 'client'
+      ? { status: 'ok', role: 'client', client: { name: a.name, brands: a.brands } }
+      : { status: 'ok', role: 'team' });
   });
 
   // ---------- Health ----------
@@ -64,6 +68,9 @@ module.exports = function(app) {
   app.post("/api/llm", async (req, res) => {
     if (!checkAuth(req, res)) return;
     const { provider, query, brands, location, sentiment } = req.body;
+    // Client : la première marque (celle étudiée) doit être la sienne
+    const focus = Array.isArray(brands) && brands[0] ? (brands[0].name || brands[0]) : '';
+    if (!checkBrand(req, res, focus)) return;
     console.log(`📤 [DISPATCHING] Provider: ${provider}`);
 
     if (!provider) return res.status(400).json({ error: 'Bad Request', message: 'Provider parameter is required' });
@@ -95,6 +102,7 @@ module.exports = function(app) {
     if (!checkAuth(req, res)) return;
     const { brand, sector, angle, count, language } = req.body;
     if (!brand) return res.status(400).json({ error: 'Bad Request', message: 'brand is required' });
+    if (!checkBrand(req, res, brand)) return;
 
     try {
       const prompts = await suggestPrompts({ brand, sector, angle, count, language });
@@ -112,6 +120,7 @@ module.exports = function(app) {
 
     const rows = Array.isArray(req.body.rows) ? req.body.rows : [];
     if (!rows.length) return res.status(400).json({ error: 'Bad Request', message: 'rows[] is required' });
+    for (const b of new Set(rows.map(r => String(r.brand || '')))) if (!checkBrand(req, res, b)) return;
 
     const clean = rows.map(r => ({
       ...historyExtras(r),
@@ -151,6 +160,7 @@ module.exports = function(app) {
     if (!historyConfigured()) return res.status(503).json({ error: 'History not configured', configured: false });
 
     const brand = req.query.brand ? String(req.query.brand) : null;
+    if (!checkBrand(req, res, brand)) return;
     const days = Math.min(parseInt(req.query.days || '90', 10) || 90, 365);
     const limit = Math.min(parseInt(req.query.limit || '2000', 10) || 2000, 5000);
     const since = new Date(Date.now() - days * 86400000).toISOString();
@@ -173,6 +183,7 @@ module.exports = function(app) {
     if (!historyConfigured()) return res.status(503).json({ error: 'History not configured', configured: false });
 
     const { brand, provider, days } = sovFilters(req.query);
+    if (!checkBrand(req, res, brand)) return;
 
     try {
       const rows = await readSovRows({ brand, provider, days });
@@ -191,10 +202,10 @@ module.exports = function(app) {
   });
 
   // ---------- Exports CSV / PDF / Google Slides ----------
-  require('./export.js')(app, { checkAuth, historyConfigured, readSovRows, readRunRows, sovFilters, aggregateShareOfVoice, normalize });
+  require('./export.js')(app, { checkAuth, checkBrand, teamOnly, historyConfigured, readSovRows, readRunRows, sovFilters, aggregateShareOfVoice, normalize });
 
   // ---------- Études : relancer les mêmes prompts, progression ----------
-  require('./runs.js')(app, { checkAuth, historyConfigured, readRunRows, aggregateShareOfVoice, normalize });
+  require('./runs.js')(app, { checkAuth, checkBrand, historyConfigured, readRunRows, aggregateShareOfVoice, normalize });
 };
 
 // =====================================================

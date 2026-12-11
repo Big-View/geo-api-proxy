@@ -483,8 +483,8 @@
     <div class="login-overlay" id="loginOverlay">
         <form class="login-box" id="loginForm">
             <h2>Connexion</h2>
-            <p>Saisissez le jeton d'équipe de l'outil GEO. Il est gardé dans ce navigateur uniquement.</p>
-            <input type="password" id="loginToken" placeholder="Jeton d'équipe" autocomplete="current-password" required>
+            <p>Saisissez votre jeton d'accès à l'outil GEO. Il est gardé dans ce navigateur uniquement.</p>
+            <input type="password" id="loginToken" placeholder="Jeton d'accès" autocomplete="current-password" required>
             <div class="login-error" id="loginError"></div>
             <button class="btn-analyze" type="submit" id="loginBtn" style="width:100%">Se connecter</button>
         </form>
@@ -618,13 +618,41 @@
                 if (!r.ok) { $('loginError').textContent = `Proxy indisponible (erreur ${r.status}) : réessayez dans 30 secondes.`; return; }
                 teamToken = candidate;
                 try { localStorage.setItem(TOKEN_KEY, candidate); } catch {}
+                applyAccess(await r.json().catch(() => ({})));
                 $('loginOverlay').classList.remove('visible');
                 loginWaiters.splice(0).forEach(r => r());
             } catch {
                 $('loginError').textContent = 'Proxy injoignable (Render sort de veille) : réessayez dans 30 secondes.';
             } finally { btn.disabled = false; btn.textContent = 'Se connecter'; }
         });
-        $('logoutBtn').addEventListener('click', () => { forgetToken(); askToken(); });
+        $('logoutBtn').addEventListener('click', () => { forgetToken(); applyAccess({ role: 'team' }); askToken(); });
+
+        // ---------- Accès client : limité à ses marques, sans Google Slides ----------
+        let access = { role: 'team' };
+        function applyAccess(a) {
+            access = a && a.role === 'client' && a.client ? a : { role: 'team' };
+            const client = access.role === 'client';
+            document.querySelectorAll('[data-export="slides"]').forEach(b => { b.style.display = client ? 'none' : ''; });
+            $('logoutBtn').textContent = client ? 'Se déconnecter' : 'Changer de jeton';
+            let list = $('clientBrands');
+            if (!list) { list = document.createElement('datalist'); list.id = 'clientBrands'; document.body.appendChild(list); }
+            list.innerHTML = client ? access.client.brands.map(b => `<option value="${esc(b)}">`).join('') : '';
+            if (client) {
+                brandInput.setAttribute('list', 'clientBrands');
+                const ok = access.client.brands.map(normalize);
+                if (!ok.includes(normalize(brandInput.value.trim()))) {
+                    brandInput.value = access.client.brands[0];
+                    brandInput.dispatchEvent(new Event('change'));
+                }
+            } else brandInput.removeAttribute('list');
+        }
+        async function loadAccess() {
+            if (!teamToken) return;
+            try {
+                const r = await fetch(PROXY_BASE + '/api/auth-check', { headers: { 'x-geo-token': teamToken } });
+                if (r.ok) applyAccess(await r.json());
+            } catch { /* proxy en veille : l'accès sera vérifié au prochain appel */ }
+        }
 
         function headers() { return { 'Content-Type': 'application/json', 'x-geo-token': teamToken }; }
         async function api(path, opts = {}, retried) {
@@ -1170,6 +1198,7 @@
         (async () => {
             try { const b = localStorage.getItem(BRAND_KEY); if (b) brandInput.value = b; } catch {}
             const h = await checkProxy(true);
+            await loadAccess();
             historyMode = h && h.history ? 'server' : 'local';
             setHistoryStatus();
             loadHistory(true);

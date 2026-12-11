@@ -9,13 +9,14 @@
  *                                        globalement et prompt par prompt
  */
 
-module.exports = function(app, { checkAuth, historyConfigured, readRunRows, aggregateShareOfVoice, normalize }) {
+module.exports = function(app, { checkAuth, checkBrand, historyConfigured, readRunRows, aggregateShareOfVoice, normalize }) {
 
   const needBrand = (req, res) => {
     if (!checkAuth(req, res)) return null;
     if (!historyConfigured()) { res.status(503).json({ error: 'History not configured', configured: false }); return null; }
     const brand = req.query.brand ? String(req.query.brand) : '';
     if (!brand) { res.status(400).json({ error: 'Bad Request', message: 'brand is required' }); return null; }
+    if (!checkBrand(req, res, brand)) return null;
     return brand;
   };
 
